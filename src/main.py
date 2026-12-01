@@ -25,7 +25,9 @@ import pyautogui
 import fitz
 import psutil
 
-from contrato import adicionar_argumentos, pasta_existente, registros_para_dados, Retorno
+from contrato import (
+    adicionar_argumentos, pasta_existente, parse_periodo, registros_para_dados, Retorno,
+)
 
 from openpyxl import load_workbook
 from pywinauto import Desktop
@@ -521,22 +523,36 @@ def login():
 # LEITURA DA PLANILHA
 # ======================================================================
 def ler_planilha(caminho):
-    """Devolve [(matricula, [anos ordenados]), ...] a partir da planilha."""
+    """Devolve [(matricula, [anos ordenados]), ...] a partir da planilha.
+
+    Coluna A = matrícula. Período: coluna B no formato ``AAAA-AAAA`` (texto) ou,
+    como antes, datas inicial e final nas colunas B e C. Período inválido levanta
+    ValueError indicando a linha.
+    """
     wb = load_workbook(caminho, data_only=True)
 
     try:
         ws = wb.active
         registros = {}
 
-        for linha in ws.iter_rows(min_row=2, values_only=True):
-            matricula, data_inicial, data_final = linha[:3]
+        for numero, linha in enumerate(ws.iter_rows(min_row=2, values_only=True), start=2):
+            matricula, segundo, terceiro = (list(linha[:3]) + [None, None, None])[:3]
 
-            if not matricula or not data_inicial or not data_final:
+            if not matricula or not segundo:
                 continue
 
-            registros.setdefault(str(matricula), set()).update(
-                range(data_inicial.year, data_final.year + 1)
-            )
+            if isinstance(segundo, str):
+                try:
+                    inicial, final = parse_periodo(segundo)
+                except ValueError as exc:
+                    raise ValueError(f"Planilha, linha {numero}: {exc}") from None
+                anos = range(inicial, final + 1)
+            else:
+                if not terceiro:
+                    continue
+                anos = range(segundo.year, terceiro.year + 1)
+
+            registros.setdefault(str(matricula), set()).update(anos)
     finally:
         wb.close()
 
@@ -944,6 +960,21 @@ def sanitizar_nome(nome):
 # ======================================================================
 # ORGANIZAÇÃO DO PDF
 # ======================================================================
+def resolver_destino(nome_servidor, ano):
+    """
+    Devolve (pasta, nome_do_arquivo) do PDF, já com o nome lido do PDF temporário.
+
+    - Sem --pasta: PASTA_SERVIDORES/<nome>/FICHA FINANCEIRA <ano>.pdf (comportamento original).
+    - Com --pasta: direto na pasta informada. Como ela recebe fichas de vários
+      servidores, o nome vai no arquivo para que um não sobrescreva o outro:
+      FICHA FINANCEIRA <ano> - <nome>.pdf
+    """
+    if PASTA_DESTINO_FIXA is not None:
+        return PASTA_DESTINO_FIXA, f"FICHA FINANCEIRA {ano} - {nome_servidor}.pdf"
+
+    return PASTA_SERVIDORES / nome_servidor, f"FICHA FINANCEIRA {ano}.pdf"
+
+
 @cronometrar("organizar arquivo (total, inclui extração)")
 def organizar_pdf_temporario():
     _banner("ORGANIZANDO FICHA FINANCEIRA")
@@ -987,7 +1018,7 @@ def organizar_pdf_temporario():
         print("ERRO: nome do servidor vazio após a sanitização.")
         return False
 
-    pasta_servidor = PASTA_SERVIDORES / nome_servidor
+    pasta_servidor, nome_arquivo = resolver_destino(nome_servidor, ano)
 
     try:
         pasta_servidor.mkdir(parents=True, exist_ok=True)
@@ -996,9 +1027,9 @@ def organizar_pdf_temporario():
         return False
 
     print()
-    print(f"Pasta do servidor: {pasta_servidor}")
+    print(f"Pasta de destino: {pasta_servidor}")
 
-    destino = pasta_servidor / f"FICHA FINANCEIRA {ano}.pdf"
+    destino = pasta_servidor / nome_arquivo
 
     print(f"Destino: {destino}")
 
@@ -1010,6 +1041,15 @@ def organizar_pdf_temporario():
             print()
             print("ERRO: o PDF não foi encontrado no destino após a movimentação.")
             return False
+
+        if destino.stat().st_size <= 0:
+            print()
+            print("ERRO: o PDF no destino está vazio.")
+            return False
+
+        # Único ponto que registra destinos: só depois do PDF confirmado no destino.
+        if RETORNO is not None:
+            RETORNO.ficha_salva(destino.parent)
 
         print()
         print("PDF ORGANIZADO COM SUCESSO.")
@@ -1112,20 +1152,10 @@ def obter_dados(args, parser):
             parser.error("Use --mat ou o caminho da planilha, não os dois.")
 
         matricula, periodo = args.mat
-        resultado = re.fullmatch(r"(\d{4})-(\d{4})", periodo)
-
-        if not resultado:
-            parser.error(
-                "Período inválido. Use o formato ANO_INICIAL-ANO_FINAL, "
-                "por exemplo: 2000-2005."
-            )
-
-        ano_inicial, ano_final = int(resultado.group(1)), int(resultado.group(2))
-
-        if ano_inicial > ano_final:
-            parser.error("O ano inicial não pode ser maior que o ano final.")
-        if ano_inicial < 2001:
-            parser.error("O ano inicial não pode ser menor que 2001.")
+        try:
+            ano_inicial, ano_final = parse_periodo(periodo)
+        except ValueError as exc:
+            parser.error(str(exc))
 
         return [(matricula, list(range(ano_inicial, ano_final + 1)))]
 
@@ -1135,7 +1165,10 @@ def obter_dados(args, parser):
         if not planilha.is_file():
             parser.error(f"Planilha não encontrada: {planilha}")
 
-        return ler_planilha(planilha)
+        try:
+            return ler_planilha(planilha)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     parser.error(
         "Informe --registros, uma planilha ou --mat MATRICULA ANO_INICIAL-ANO_FINAL."
@@ -1169,34 +1202,74 @@ def _processar_ano(matricula, ano):
     return None
 
 
-def executar(dados):
-    """Processa todos os registros. Devolve (sucesso, mensagem_de_erro)."""
-
-    _banner("REGISTROS ENCONTRADOS")
-
-    for matricula, anos in dados:
-        print(f"Matrícula: {matricula} | Anos: {anos[0]} até {anos[-1]}")
-
-    # ------------------------------ ambiente inicial --------------------------------
+def _iniciar_sessao():
+    """Abre o Folha, faz login e abre a janela interna. Devolve mensagem de erro ou None."""
     with medir("inicialização (abrir, login, janela interna)"):
         if not abrir_jms():
-            return False, "Falhou ao abrir o JMS."
+            return "Falhou ao abrir o JMS."
 
         if not login():
-            return False, "Login no Folha não concluído."
+            return "Login no Folha não concluído."
 
         if not abrir_janela_interna():
-            return False, "Abrir janela interna resultou em erro."
+            return "Abrir janela interna resultou em erro."
 
         # identifica a janela interna
         with medir("verificar janela interna"):
             janela_interna_ok = verificar_janela_interna(TITULO_INTERNO, TITULO_JMS)
 
         if not janela_interna_ok:
-            return False, "Janela interna não identificada"
+            return "Janela interna não identificada"
+
+    return None
+
+
+def _iniciar_sessao_segura():
+    try:
+        return _iniciar_sessao()
+    except Exception as exc:
+        traceback.print_exc()
+        return f"Erro inesperado ao iniciar o Folha: {exc}"
+
+
+def _processar_ano_seguro(matricula, ano):
+    """Como _processar_ano, mas converte exceções em mensagem (a falha fica restrita ao ano)."""
+    try:
+        return _processar_ano(matricula, ano)
+    except Exception as exc:
+        traceback.print_exc()
+        return f"Erro inesperado (matrícula {matricula}, ano {ano}): {exc}"
+
+
+def executar(dados):
+    """
+    Processa todas as combinações matrícula/ano. Devolve (sem_falhas, mensagem_de_erro).
+
+    Uma falha em uma combinação é registrada em RETORNO.falhas e o processo segue
+    para as demais. Como o estado da tela do Folha fica incerto após uma falha, o
+    Folha é reiniciado (mesmas funções da inicialização) antes da próxima combinação.
+    """
+
+    _banner("REGISTROS ENCONTRADOS")
+
+    for matricula, anos in dados:
+        print(f"Matrícula: {matricula} | Anos: {anos[0]} até {anos[-1]}")
+
+    combinacoes = [(matricula, ano) for matricula, anos in dados for ano in anos]
+    RETORNO.definir_total(len(combinacoes))
+
+    # ------------------------------ ambiente inicial --------------------------------
+    erro_inicial = _iniciar_sessao_segura()
+
+    if erro_inicial:
+        RETORNO.falha(erro_inicial)
+        return False, erro_inicial
 
     # ------------------------ ciclo de matrículas ------------------------
     total_matriculas = len(dados)
+    tratadas = set()
+    reiniciar = False
+    abortado = ""
 
     for indice_matricula, (matricula, anos) in enumerate(dados, start=1):
 
@@ -1212,11 +1285,29 @@ def executar(dados):
                 print(f"Matrícula: {matricula}")
                 print(f"Ano: {ano}")
 
+                if reiniciar:
+                    _banner("REINICIANDO O FOLHA APÓS FALHA ANTERIOR")
+                    erro_sessao = _iniciar_sessao_segura()
+
+                    if erro_sessao:
+                        abortado = (
+                            "Não foi possível reiniciar o Folha após uma falha: "
+                            f"{erro_sessao}"
+                        )
+                        break
+
+                    reiniciar = False
+
                 with medir("ano (total)"):
-                    erro = _processar_ano(matricula, ano)
+                    erro = _processar_ano_seguro(matricula, ano)
+                    tratadas.add((matricula, ano))
 
                     if erro:
-                        return False, erro
+                        print()
+                        print(f"ERRO: {erro}", file=sys.stderr)
+                        RETORNO.falha(erro, matricula, ano)
+                        reiniciar = True
+                        continue
 
                     if indice_ano < len(anos):
                         if not avancar_para_proximo_ano():
@@ -1228,8 +1319,16 @@ def executar(dados):
                         if indice_matricula < total_matriculas:
                             preparar_proxima_matricula()
 
+        if abortado:
+            break
+
         if indice_matricula < total_matriculas:
             time.sleep(1)
+
+    if abortado:
+        for matricula, ano in combinacoes:
+            if (matricula, ano) not in tratadas:
+                RETORNO.falha("Não processado: o Folha não pôde ser reiniciado.", matricula, ano)
 
     _banner("PROCESSAMENTO CONCLUÍDO")
 
@@ -1237,29 +1336,63 @@ def executar(dados):
     print("Fechando JMS")
     print()
 
-    fechar_jms()
+    try:
+        fechar_jms()
+    except Exception as exc:
+        print(f"[AVISO] Não foi possível fechar o Folha: {exc}")
+
+    if abortado:
+        return False, abortado
+
+    if RETORNO.falhas:
+        return False, (
+            f"{len(RETORNO.falhas)} de {len(combinacoes)} ficha(s) não foram geradas "
+            "(detalhes em 'falhas')."
+        )
 
     return True, ""
+
+
+EPILOGO_AJUDA = """\
+Use apenas UMA forma de entrada por execução: planilha, --mat ou --registros.
+--pasta é opcional e vale para qualquer uma delas.
+
+Destino dos PDFs:
+  sem --pasta  <Servidores>/<nome lido do PDF>/FICHA FINANCEIRA <ano>.pdf
+  com --pasta  <pasta>/FICHA FINANCEIRA <ano> - <nome lido do PDF>.pdf
+
+Retorno (--retorno): JSON com status (sucesso_total | sucesso_parcial | falha),
+pastas_processadas (pastas que de fato receberam PDF), falhas por matrícula/ano.
+Código de saída: 0 somente em sucesso_total; 1 em sucesso parcial ou falha; 2 argumentos inválidos.
+
+Exemplos:
+  python main.py planilha.xlsx
+  python main.py --mat 1234 2001-2005 --pasta "C:\\Fichas\\Joao"
+  python main.py --servidores "C:\\Servidores" --registros "[{\\"matricula\\":\\"1234\\",\\"inicio\\":2007,\\"fim\\":2008}]" --retorno ret.json
+"""
 
 
 def main():
     global PASTA_SERVIDORES, PASTA_DESTINO_FIXA, RETORNO, PERF_ATIVO
 
     parser = argparse.ArgumentParser(
-        description="Gera fichas financeiras (2008 e anteriores) por registros, planilha ou matrícula."
+        description="Gera fichas financeiras (2008 e anteriores) por registros, planilha ou matrícula.",
+        epilog=EPILOGO_AJUDA,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
 
     parser.add_argument(
         "planilha",
         nargs="?",
-        help="Caminho da planilha Excel com as matrículas e os períodos."
+        help="Planilha Excel: coluna A = matrícula; coluna B = período AAAA-AAAA "
+             "(ou, no formato anterior, datas inicial e final nas colunas B e C)."
     )
 
     parser.add_argument(
         "--mat",
         nargs=2,
         metavar=("MATRICULA", "PERIODO"),
-        help="Matrícula e intervalo de anos. Ex.: --mat 1234 2000-2005"
+        help="Matrícula e período AAAA-AAAA. Ex.: --mat 1234 2001-2005"
     )
 
     adicionar_argumentos(parser)
@@ -1293,27 +1426,31 @@ def main():
         RETORNO.gravar(False, "Nenhum registro encontrado.")
         return 1
 
-    # --------------------------- impressora -------------------------------
-    if not definir_impressora():
-        input("Impressora não é a pdf")
-
     try:
+        # ------------------------- impressora ---------------------------
+        if not definir_impressora():
+            input("Impressora não é a pdf")
+
         with medir("execução total"):
             sucesso, erro = executar(dados)
+    except KeyboardInterrupt:
+        sucesso, erro = False, "Execução interrompida pelo usuário."
+        RETORNO.falha(erro)
     except Exception as exc:
         traceback.print_exc()
         sucesso, erro = False, f"Erro inesperado: {exc}"
-
-    if not sucesso:
-        print()
-        print(f"ERRO: {erro}", file=sys.stderr)
         RETORNO.falha(erro)
 
-    RETORNO.gravar(sucesso, erro)
+    if erro:
+        print()
+        print(f"ERRO: {erro}", file=sys.stderr)
+
+    # O JSON é gravado sempre (sucesso total, parcial ou falha).
+    status = RETORNO.gravar(sucesso, erro)
 
     imprimir_relatorio_tempos()
 
-    return 0 if sucesso else 1
+    return 0 if status == "sucesso_total" else 1
 
 
 if __name__ == "__main__":
